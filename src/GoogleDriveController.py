@@ -581,11 +581,11 @@ class GoogleDrive(GoogleTOKENControl):
 
         | 例外 | 条件 |
         |---|---|
-        | `ValueError` | マイドライブ直下を指定した |
+        | `ValueError` | ルートフォルダ(`/`)を指定した |
         """
         item = self._require(target)
         if item["id"] == self._info("root")["id"]:
-            raise ValueError("マイドライブ全体の削除はできません")
+            raise ValueError("ルートフォルダ(/)は指定できません")
         if item["mimeType"] == FOLDER_TYPE:
             items = self._children(item["id"])
         else:
