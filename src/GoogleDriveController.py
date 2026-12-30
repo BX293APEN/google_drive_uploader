@@ -234,25 +234,26 @@ class GoogleDrive(GoogleTOKENControl):
         """
         ## 作成先の情報
 
+        この時点ではフォルダもファイルも作らない。
+
         | 引数 | 型 | 説明 |
         |---|---|---|
         | `path` | `str` | 作成するファイルのパス |
 
         | 戻り値 | 説明 |
         |---|---|
-        | `dict` | `id` が `None` で、`name` と `parent` を持つ情報 |
+        | `dict` | `id` が `None` で、`name` と `parent_path` を持つ情報 |
 
         | 例外 | 条件 |
         |---|---|
-        | `FileNotFoundError` | 親フォルダが存在しない |
+        | `ValueError` | ファイル名が無い |
         """
-        parent, _, name = path.rstrip("/").rpartition("/")
+        parent, _, name = path.rpartition("/")
         if not name or name.startswith("id:"):
             raise ValueError(f"ファイル名がありません: {path}")
-        folder = self._require(parent or "/")
-        if folder["mimeType"] != FOLDER_TYPE:
-            raise NotADirectoryError(f"フォルダではありません: {parent}")
-        return {"id": None, "name": name, "parent": folder["id"], "mimeType": None}
+        return {
+            "id": None, "name": name, "parent_path": parent or "/", "mimeType": None
+        }
 
     @staticmethod
     def _check_binary(item):
@@ -290,8 +291,9 @@ class GoogleDrive(GoogleTOKENControl):
         | `dict` | 送信後のファイル情報 |
         """
         if item["id"] is None:
+            parent = item.get("parent") or self.mkdir(item["parent_path"])
             request = self._files().create(
-                body={"name": item["name"], "parents": [item["parent"]]},
+                body={"name": item["name"], "parents": [parent]},
                 media_body=media,
                 fields=FIELDS,
                 supportsAllDrives=True,
@@ -305,13 +307,63 @@ class GoogleDrive(GoogleTOKENControl):
             )
         return request.execute()
 
+    # ## フォルダの作成
+
+    def mkdir(self, path):
+        """
+        ## フォルダの作成(`mkdir -p` 相当)
+
+        途中のフォルダも含めて、無いものだけを作る。
+
+        | 引数 | 型 | 説明 |
+        |---|---|---|
+        | `path` | `str` | ドライブのフォルダのパス |
+
+        | 戻り値 | 説明 |
+        |---|---|
+        | `str` | 指定したフォルダの ID |
+
+        | 例外 | 条件 |
+        |---|---|
+        | `NotADirectoryError` | 途中または末尾がファイル |
+        | `ValueError` | パスが空、または同じ名前が複数ある |
+        """
+        if not path:
+            raise ValueError("パスが空です")
+        parts = [p for p in path.split("/") if p]
+        if parts and parts[0].startswith("id:"):
+            item = self._info(parts.pop(0)[3:])
+        else:
+            item = self._info("root")
+        for part in parts:
+            if item["mimeType"] != FOLDER_TYPE:
+                raise NotADirectoryError(f"フォルダではありません: {item['name']}")
+            found = self._children(item["id"], part)
+            if len(found) > 1:
+                raise ValueError(f"同じ名前が複数あります: {path} ({part})")
+            if found:
+                item = found[0]
+            else:
+                item = self._files().create(
+                    body={
+                        "name": part,
+                        "mimeType": FOLDER_TYPE,
+                        "parents": [item["id"]],
+                    },
+                    fields=FIELDS,
+                    supportsAllDrives=True,
+                ).execute()
+        if item["mimeType"] != FOLDER_TYPE:
+            raise NotADirectoryError(f"フォルダではありません: {path}")
+        return item["id"]
+
     # ## `driveFile` の操作
 
     def open(self, driveFile):
         """
         ## ファイルを開く
 
-        ファイルが無くても親フォルダがあれば開ける(`write` で作成する)。
+        ファイルが無くても開ける(`write` でフォルダとファイルを作成する)。
 
         | 引数 | 型 | 説明 |
         |---|---|---|
@@ -394,7 +446,8 @@ class GoogleDrive(GoogleTOKENControl):
         """
         ## アップロード
 
-        同じ名前のファイルがある場合は上書きする。
+        同じ名前のファイルがある場合は上書きする。無いフォルダは作成する。
+        `dist` が存在しない場合、末尾が `/` ならフォルダ、それ以外はファイル名とする。
 
         | 引数 | 型 | 説明 |
         |---|---|---|
@@ -418,8 +471,13 @@ class GoogleDrive(GoogleTOKENControl):
             }
         elif item is None:
             if dist.endswith("/"):
-                raise FileNotFoundError(f"フォルダがありません: {dist}")
-            item = self._new_target(dist)
+                item = {
+                    "id": None, "name": src.name, "parent_path": dist, "mimeType": None
+                }
+            else:
+                item = self._new_target(dist)
+        elif dist.endswith("/"):
+            raise NotADirectoryError(f"フォルダではありません: {dist}")
         if item["id"] is not None:
             self._check_binary(item)
         media = MediaFileUpload(
